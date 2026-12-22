@@ -9,10 +9,14 @@ from .optim import make_optimizer, make_scheduler
 from .objectives import normalize_targets, sample_pairs
 from .streaming import score_bag, backward_bag, select_indices
 from .metrics import ranking_metrics, macro_ranking, choose_threshold, binary_metrics
+from .importance import METHOD_NAMES, teacher_importance
 
 
 def run(config, stages, resume=False):
     c = json.loads(Path(config).read_text())
+    importance_method=c.get('importance_method','gradient')
+    if importance_method not in METHOD_NAMES:
+        raise ValueError('importance_method must be gradient or attention')
     if c.get('student_loss', 'mse') not in ('mse', 'huber', 'pairwise', 'margin_pairwise_logistic'):
         raise ValueError('Unsupported CLI student loss')
     if c.get('mil_epochs', 100) < 1 or c.get('student_epochs', 50) < 1:
@@ -92,17 +96,23 @@ def run(config, stages, resume=False):
             if targets_path.exists(): raise FileExistsError('Targets already exist')
             targets={}
             for row in train+val:
-                x=features(row).unsqueeze(0).to(device).requires_grad_(True)
-                grad,=torch.autograd.grad(teacher(x)[0,1],x)
-                values=grad.squeeze(0).norm(dim=-1).detach().cpu()
-                if not torch.isfinite(values).all(): raise FloatingPointError('Invalid importance target')
+                x=features(row).unsqueeze(0).to(device)
+                values=teacher_importance(teacher,x,importance_method)
                 targets[row['slide_id']]={'values':values,'feature_sha256':digest(row['feature_path'])}
-                del grad,x
-            save_checkpoint(targets_path,{'method':'positive_logit_input_gradient_l2','teacher_sha256':digest(tp),'targets':targets})
+                del x
+            save_checkpoint(targets_path,{'method':METHOD_NAMES[importance_method],'teacher_sha256':digest(tp),'targets':targets})
+        # Optional paired experiment: reproduce the original student's initial
+        # RNG stream, even when reusing a teacher instead of retraining it.
+        if c.get('student_rng_checkpoint'):
+            state=load_checkpoint(c['student_rng_checkpoint'])
+            torch.set_rng_state(state['cpu_rng'])
+            if device.type=='cuda': torch.cuda.set_rng_state_all(state['cuda_rng'])
         student=build_student(c['student']).to(device)
         if 'student' in stages:
             if sp.exists(): raise FileExistsError('Student already exists')
             cache=load_checkpoint(targets_path)
+            if cache.get('method')!=METHOD_NAMES[importance_method]:
+                raise ValueError('Cached target method does not match importance_method')
             if cache['teacher_sha256']!=digest(tp): raise ValueError('Teacher/target identity mismatch')
             target={}
             for row in train+val:

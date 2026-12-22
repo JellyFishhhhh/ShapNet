@@ -54,3 +54,20 @@ CPU synthetic tests cover numerical gradient equivalence, all six MIL forward/ba
 ## Runtime integrity and teacher restart
 
 Optional manifest column `feature_sha256` pins every feature file to prevalidated bytes. Every read verifies and deserializes the same byte buffer; three bounded retries allow a transient bad read to recover, emitting a warning. Persistent corruption is never ignored or filled. Teacher `teacher_last.pt` now stores model, optimizer, scheduler, epoch, history and torch CPU/CUDA RNG state after every epoch. Use `--resume` with a teacher-stage run to continue from that checkpoint. Historical runs without this artifact cannot be resumed exactly. Student epoch resume is not implemented.
+
+## Attention-supervised comparison
+
+Set `importance_method` to `attention` to generate labels from the teacher's
+**final MIL softmax pooling weights**, one per original patch. RRTMIL/AttMIL
+with attention pooling are supported; unsupported models fail explicitly.
+The entire bag is evaluated at once in eval/no-grad mode. These weights are
+shared across classes and are not signed class contributions or Shapley values.
+The default remains `gradient`; cache method metadata is checked before training.
+Use a new output directory and fresh targets/student, and copy the existing
+teacher checkpoint and identical splits there. Run `--stages targets,student,evaluate`.
+An optional `student_rng_checkpoint` can point to the original teacher_last.pt to
+replay the CPU/CUDA RNG stream used immediately before the original student was
+constructed. This preserves its initialization and initial sample-order stream
+for a paired comparison without retraining the teacher. The existing log/minmax
+normalization and pairwise objective are unchanged. Example configuration:
+`configs/lung_cancer_rrtmil_attention.json` (edit manifest/output/RNG paths locally).
