@@ -8,7 +8,7 @@ from sklearn.metrics import (roc_auc_score, roc_curve, accuracy_score,
 from .streaming import select_indices
 
 
-def ranking_metrics(scores, targets, ratio=0.3):
+def ranking_metrics(scores, targets, ratio=0.3, min_patches=1, attention=None, kl=False):
     def finite_or_none(value):
         return float(value) if np.isfinite(value) else None
     if len(scores) < 2 or scores.std() == 0 or targets.std() == 0:
@@ -16,16 +16,21 @@ def ranking_metrics(scores, targets, ratio=0.3):
     else:
         spearman = finite_or_none(spearmanr(scores.numpy(), targets.numpy()).statistic)
         kendall = finite_or_none(kendalltau(scores.numpy(), targets.numpy()).statistic)
-    pred = set(select_indices(scores, ratio, min_patches=1).tolist())
-    truth = set(select_indices(targets, ratio, min_patches=1).tolist())
-    return {"spearman": spearman, "kendall": kendall,
-            "topk_overlap": len(pred & truth) / len(truth),
-            "mae": float(torch.mean(torch.abs(scores - targets)))}
+    selected = select_indices(scores, ratio, min_patches=min_patches)
+    pred = set(selected.tolist())
+    truth = set(select_indices(targets, ratio, min_patches=min_patches).tolist())
+    estimates = scores.softmax(dim=0) if kl else scores
+    result = {"spearman": spearman, "kendall": kendall,
+              "topk_overlap": len(pred & truth) / len(truth),
+              "mae": float(torch.mean(torch.abs(estimates - targets)))}
+    if attention is not None:
+        result["attention_coverage"] = float(attention[selected].double().sum() / attention.double().sum())
+    return result
 
 
 def macro_ranking(rows):
     out = {}
-    for key in ("spearman", "kendall", "topk_overlap", "mae"):
+    for key in rows[0]:
         valid = [r[key] for r in rows if r[key] is not None]
         out[key] = float(np.mean(valid)) if valid else None
         out[key + "_valid_bags"] = len(valid)

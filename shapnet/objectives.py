@@ -1,4 +1,4 @@
-"""Additive regression and globally sampled pairwise ranking, without N×N tensors."""
+"""Full-bag KL, regression and globally sampled pairwise ranking, without N×N tensors."""
 import torch
 from torch.nn import functional as F
 
@@ -6,7 +6,7 @@ from torch.nn import functional as F
 def normalize_targets(values, method="log"):
     values = values.detach().cpu().float()
     if not torch.isfinite(values).all() or (values < 0).any():
-        raise ValueError("Expected finite, nonnegative gradient-norm targets")
+        raise ValueError("Expected finite, nonnegative importance targets")
     if method == "none":
         return values
     if method == "quantile":
@@ -33,6 +33,13 @@ def sample_pairs(n, count, seed):
 def objective(scores, target, kind="mse", pairs=None, margin=1.0):
     if scores.shape != target.shape or scores.ndim != 1:
         raise ValueError("Scores and targets must be matching vectors")
+    if kind == "kl":
+        # Exactly one WSI. Reduction by patch count would downweight large slides.
+        a = target.detach()
+        if (not a.numel() or not torch.isfinite(a).all() or (a < 0).any()
+                or not torch.isclose(a.sum(), a.new_tensor(1.), atol=1e-4, rtol=1e-4)):
+            raise ValueError("KL requires a normalized, nonnegative attention distribution")
+        return F.kl_div(F.log_softmax(scores, dim=0), a, reduction="sum")
     if kind == "mse":
         return F.mse_loss(scores, target)
     if kind == "huber":
@@ -49,7 +56,7 @@ def objective(scores, target, kind="mse", pairs=None, margin=1.0):
             return scores.sum() * 0
         diff = scores[left] - scores[right]
         return F.softplus(margin - sign[valid] * diff[valid]).mean()
-    raise ValueError("Supported losses: mse, huber, bce, pairwise, margin_pairwise_logistic")
+    raise ValueError("Supported losses: kl, mse, huber, bce, pairwise, margin_pairwise_logistic")
 
 
 def binary_targets(values, ratio):

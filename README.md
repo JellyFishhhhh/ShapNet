@@ -25,16 +25,16 @@ slide002,patient002,1,/absolute/path/slide002.pt
 
 Each `.pt` is a finite float tensor `[N,D]`. Provide real patient IDs explicitly, not guessed from slide names. Both classes and enough patients for stratified train/validation/test splits are required. Paths in configuration are relative to the current working directory; feature paths are relative to the manifest. Use a new output directory for each changed configuration. Edit `device` to `cpu` on CPU hosts.
 
-Stages: `teacher,targets,student,evaluate`, always executed in that order. Later stages require earlier artifacts. Existing training artifacts are never overwritten. This supports stage reuse, not optimizer/epoch resume. Teacher training uses one full WSI per update and can still OOM for very large bags; this release does not alter teacher context by silently subsampling it.
+Stages: `teacher,targets,student,evaluate`, always executed in that order. Later stages require earlier artifacts. Existing training artifacts are never overwritten. See the restart instructions below for epoch checkpoints. Teacher training uses one full WSI per update and can still OOM for very large bags; this release does not alter teacher context by silently subsampling it.
 
 ## Scientific contract
 
 - Patient-disjoint persisted folds; a separate validation set is mandatory. Student validation uses that held-out patient set.
-- Importance is **positive-class logit input-gradient L2 norm**, not exact Shapley values. Failures stop the run; samples are never silently discarded.
+- Default importance uses **positive-class logit input-gradient L2 norm**. An optional mode uses attention weights. Neither computes exact Shapley values. Failures stop the run; samples are never silently discarded.
 - Students: `patch_mlp`, `context_mlp`, `transformer`. LayerNorm replaces BatchNorm. Dropout is zero to permit exact deterministic recomputation.
 - Full-bag mean is explicit context. Transformer attention is confined to deterministic contiguous blocks: **not equivalent to full-bag self-attention**. Block size is an experimental hyperparameter and identical during train/validation/inference.
 - Two-pass backprop retains scalar predictions on CPU, then recomputes one block at a time. Global sampled pairwise comparisons cross block boundaries. Tests compare gradients with a reference retained-graph calculation.
-- Losses: MSE, Huber, pairwise logistic (including the alias `margin_pairwise_logistic`). Unsupported historical ranking losses are rejected. The low-level BCE helper is available, but CLI binary-target training is not supported.
+- Losses: attention KL, MSE, Huber, pairwise logistic (including the alias `margin_pairwise_logistic`). Unsupported historical ranking losses are rejected. The low-level BCE helper is available, but CLI binary-target training is not supported.
 - Each bag has one optimizer update; all patches contribute to regression, sampled global pairs to ranking. No hidden forward subsampling.
 - Ranking metrics are computed per WSI then macro-averaged; undefined correlations are reported as null with valid-bag counts.
 - Top-K preserves original relative order, including 100% retention. Removing patches still changes positional layouts for RRTMIL/TransMIL.
@@ -53,7 +53,7 @@ CPU synthetic tests cover numerical gradient equivalence, all six MIL forward/ba
 
 ## Runtime integrity and teacher restart
 
-Optional manifest column `feature_sha256` pins every feature file to prevalidated bytes. Every read verifies and deserializes the same byte buffer; three bounded retries allow a transient bad read to recover, emitting a warning. Persistent corruption is never ignored or filled. Teacher `teacher_last.pt` now stores model, optimizer, scheduler, epoch, history and torch CPU/CUDA RNG state after every epoch. Use `--resume` with a teacher-stage run to continue from that checkpoint. Historical runs without this artifact cannot be resumed exactly. Student epoch resume is not implemented.
+Optional manifest column `feature_sha256` pins every feature file to prevalidated bytes. Every read verifies and deserializes the same byte buffer; three bounded retries allow a transient bad read to recover, emitting a warning. Persistent corruption is never ignored or filled. Teacher `teacher_last.pt` now stores model, optimizer, scheduler, epoch, history and torch CPU/CUDA RNG state after every epoch. Use `--resume` with a teacher-stage run to continue from that checkpoint. Historical runs without this artifact cannot be resumed exactly. Student training writes student_last.pt with optimizer, schedule, early-stop state, target digest and RNG states. After an interrupted student epoch, use `--resume --stages student,evaluate` with the original configuration and artifacts. Omit any already completed stages when resuming.
 
 ## Attention-supervised comparison
 
@@ -71,3 +71,15 @@ constructed. This preserves its initialization and initial sample-order stream
 for a paired comparison without retraining the teacher. The existing log/minmax
 normalization and pairwise objective are unchanged. Example configuration:
 `configs/lung_cancer_rrtmil_attention.json` (edit manifest/output/RNG paths locally).
+
+## Full fold with attention KL
+
+```bash
+python -m shapnet --config configs/lung_cancer_rrtmil_attention_kl.json
+```
+
+Run from the project root with a validated manifest. The new output directory starts with a freshly initialized teacher and student. Fold 0 uses one full slide per optimizer update, teacher validation AUC for selection and student macro validation Spearman for selection with patience 10. The teacher uses 16 regions per axis in regional attention and the upstream default 8 per axis in cross-region attention.
+
+Set `student_loss=kl`, `importance_method=attention`, `normalization=none` and `temperature=1`. For each WSI the teacher supplies raw final pooling probabilities. The student concatenates block logits before a single full-slide log-softmax. The KL from teacher to student sums over patches, then epoch losses average equally over slides. No pair sampling or second softmax of teacher probabilities occurs. For KL, MAE compares probabilities, rank metrics use logits, and coverage sums raw attention over the student-selected patches. The top fraction and minimum selection count apply to both validation ranking and inference.
+
+Open `fold_0/dashboard.html` locally for an offline view updated every 30 seconds. `progress.json` records current stage, slide count and running mean loss. Each epoch writes `teacher.csv` or `student.csv` and the corresponding JSON history. CSV, log and dashboard epochs start at 1. JSON histories and checkpoints use zero-based epochs. Teacher validation loss is classification cross-entropy. For pairwise controls validation uses fixed pairs. `metrics.json` compares full and sampled test classification with independent validation-only threshold calibration. Metrics are slide-level. Training outputs stay local.
