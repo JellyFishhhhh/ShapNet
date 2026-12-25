@@ -83,3 +83,41 @@ Run from the project root with a validated manifest. The new output directory st
 Set `student_loss=kl`, `importance_method=attention`, `normalization=none` and `temperature=1`. For each WSI the teacher supplies raw final pooling probabilities. The student concatenates block logits before a single full-slide log-softmax. The KL from teacher to student sums over patches, then epoch losses average equally over slides. No pair sampling or second softmax of teacher probabilities occurs. For KL, MAE compares probabilities, rank metrics use logits, and coverage sums raw attention over the student-selected patches. The top fraction and minimum selection count apply to both validation ranking and inference.
 
 Open `fold_0/dashboard.html` locally for an offline view updated every 30 seconds. `progress.json` records current stage, slide count and running mean loss. Each epoch writes `teacher.csv` or `student.csv` and the corresponding JSON history. CSV, log and dashboard epochs start at 1. JSON histories and checkpoints use zero-based epochs. Teacher validation loss is classification cross-entropy. For pairwise controls validation uses fixed pairs. `metrics.json` compares full and sampled test classification with independent validation-only threshold calibration. Metrics are slide-level. Training outputs stay local.
+
+## Inference with existing weights
+
+From the repository root, point `run` to a completed experiment. Supply a
+precomputed FP32 feature tensor [N,D]. This command only reads the saved
+configuration, best model checkpoints, and (if present) calibrated thresholds.
+
+```bash
+run=runs/lung_cancer_attention_kl_fold0
+python -m shapnet.inference --run "$run" --fold 0 --features /path/to/bag.pt --mode optimized
+python -m shapnet.benchmark --run "$run" --fold 0 --out runs/inference_comparison
+```
+
+Single-bag modes are `full`, `streaming` (original sampling), and `optimized`.
+On CUDA the optimized MLP sampler uploads the feature tensor once, computes
+the mean on device, scores up to 16384 patches per call, and gathers the
+top-scoring features in their original order on device. The evaluation stage
+uses this path by default. For new runs, set `optimized_inference` to false to
+use the old evaluation path or set `inference_block_size` to tune the MLP
+chunk size. Training and student validation use the existing block operator.
+Transformers retain their trained block boundaries. CPU inference and CUDA
+allocation failures during selection use streaming. A teacher OOM is still
+reported. No patches are discarded to make a failing operation fit.
+
+An FP32 cutoff gap at or below 1e-5 triggers a recheck of blocks within 2e-5
+of the cutoff using the original CPU mean and scoring block size. Stable sorting
+resolves ties. The tolerances are empirical. Validate selection after changing
+checkpoints, input distributions, GPUs or arithmetic precision.
+
+The CUDA benchmark verifies ordered patch indices, class-1 probabilities
+(absolute tolerance 1e-6) and calibrated classes for validation and test bags
+before timing. It runs three counterbalanced passes, placing each method first
+once per slide. Each pass contributes one synchronized model latency per mode.
+Only the first mode includes a separately timed feature read in end-to-end
+latency. Peak MiB counts PyTorch allocated memory with both models loaded.
+Raw slides, feature extraction, model initialization and reporting are outside
+the measurement. The benchmark uses the saved manifest, feature checks and
+thresholds. Specify a fresh output directory. Keep the timing CSVs local.

@@ -9,7 +9,8 @@ from .io import seed_all, write_json, save_checkpoint, load_checkpoint, digest, 
 from .models import build_mil, build_student
 from .optim import make_optimizer, make_scheduler
 from .objectives import normalize_targets, sample_pairs, objective
-from .streaming import score_bag, backward_bag, select_indices
+from .streaming import score_bag, backward_bag
+from .inference import sample_bag
 from .metrics import ranking_metrics, macro_ranking, choose_threshold, binary_metrics
 from .importance import METHOD_NAMES, teacher_importance
 
@@ -70,8 +71,8 @@ def run(config, stages, resume=False):
                 for row in records:
                     x = features(row)
                     if student is not None:
-                        scores=score_bag(student,x,c['block_size'],device)
-                        x=x[select_indices(scores,c.get('sample_ratio',.3), min_patches=c.get('min_patches',10))]
+                        x = sample_bag(student, x, c, device,
+                                       optimized=c.get('optimized_inference', True)).features
                     logits = teacher(x.unsqueeze(0).to(device))
                     if losses is not None:
                         label = torch.tensor([row['label']], device=device)
